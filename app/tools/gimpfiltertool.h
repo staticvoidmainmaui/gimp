@@ -50,6 +50,12 @@ struct _GimpFilterTool
 
   GimpGuide          *preview_guide;
 
+  /* kk so split view has no label telling you which side is which,
+   * these handle the temp "Original"/"Preview" overlay text */
+  GimpCanvasItem     *split_label_original;
+  GimpCanvasItem     *split_label_preview;
+  guint               split_labels_timeout;
+
   gpointer            pick_identifier;
   gboolean            pick_abyss;
 

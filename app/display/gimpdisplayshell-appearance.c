@@ -24,7 +24,9 @@
 
 #include "config/gimpdisplayoptions.h"
 
+#include "core/gimpguide.h"
 #include "core/gimpimage.h"
+#include "core/gimpimage-guides.h"
 
 #include "widgets/gimpdockcolumns.h"
 #include "widgets/gimpmenumodel.h"
@@ -33,6 +35,7 @@
 
 #include "gimpcanvas.h"
 #include "gimpcanvasitem.h"
+#include "gimpcanvasproxygroup.h"
 #include "gimpdisplay.h"
 #include "gimpdisplayshell.h"
 #include "gimpdisplayshell-actions.h"
@@ -306,11 +309,16 @@ gimp_display_shell_update_show_canvas (GimpDisplayShell *shell)
                                 shell->show_all);
 }
 
+/* kk so the old code just toggled the whole guides container on/off,
+ * which also killed split view guides. now we iterate per-item and
+ * skip anything thats SPLIT_VIEW style so it stays up. the container
+ * itself stays visible, individual items get hidden instead. */
 void
 gimp_display_shell_set_show_guides (GimpDisplayShell *shell,
                                     gboolean          show)
 {
   GimpDisplayOptions *options;
+  GimpImage          *image;
 
   g_return_if_fail (GIMP_IS_DISPLAY_SHELL (shell));
 
@@ -318,7 +326,37 @@ gimp_display_shell_set_show_guides (GimpDisplayShell *shell,
 
   g_object_set (options, "show-guides", show, NULL);
 
-  gimp_canvas_item_set_visible (shell->guides, show);
+  image = gimp_display_get_image (shell->display);
+
+  if (image)
+    {
+      GimpCanvasProxyGroup *group = GIMP_CANVAS_PROXY_GROUP (shell->guides);
+      const GList          *guides;
+
+      /* keep the container visible, toggle items individually */
+      gimp_canvas_item_set_visible (shell->guides, TRUE);
+
+      for (guides = gimp_image_get_guides (image);
+           guides;
+           guides = g_list_next (guides))
+        {
+          GimpGuide      *guide = guides->data;
+          GimpCanvasItem *item;
+
+          /* dont touch split view guides, they have their own toggle */
+          if (gimp_guide_get_style (guide) == GIMP_GUIDE_STYLE_SPLIT_VIEW)
+            continue;
+
+          item = gimp_canvas_proxy_group_get_item (group, guide);
+
+          if (item)
+            gimp_canvas_item_set_visible (item, show);
+        }
+    }
+  else
+    {
+      gimp_canvas_item_set_visible (shell->guides, show);
+    }
 
   gimp_display_shell_set_action_active (shell, "view-show-guides", show);
 }

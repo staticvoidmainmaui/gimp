@@ -77,7 +77,9 @@
 #include "display/gimpdisplay.h"
 #include "display/gimpdisplayshell.h"
 #include "display/gimpdisplayshell-appearance.h"
+#include "display/gimpdisplayshell-items.h"
 #include "display/gimpdisplayshell-transform.h"
+#include "display/gimpcanvastext.h"
 #include "display/gimptoolgui.h"
 #include "display/gimptoolwidget.h"
 
@@ -194,6 +196,10 @@ static void      gimp_filter_tool_mask_changed   (GimpImage           *image,
 static void      gimp_filter_tool_add_guide      (GimpFilterTool      *filter_tool);
 static void      gimp_filter_tool_remove_guide   (GimpFilterTool      *filter_tool);
 static void      gimp_filter_tool_move_guide     (GimpFilterTool      *filter_tool);
+
+static void      gimp_filter_tool_add_split_labels    (GimpFilterTool *filter_tool);
+static void      gimp_filter_tool_remove_split_labels (GimpFilterTool *filter_tool);
+static gboolean  gimp_filter_tool_split_labels_timeout (gpointer       data);
 static void      gimp_filter_tool_guide_removed  (GimpGuide           *guide,
                                                   GimpFilterTool      *filter_tool);
 static void      gimp_filter_tool_guide_moved    (GimpGuide           *guide,
@@ -914,9 +920,15 @@ gimp_filter_tool_options_notify (GimpTool         *tool,
       gimp_filter_tool_update_filter (filter_tool);
 
       if (filter_options->preview_split)
-        gimp_filter_tool_add_guide (filter_tool);
+        {
+          gimp_filter_tool_add_guide (filter_tool);
+          gimp_filter_tool_add_split_labels (filter_tool);
+        }
       else
-        gimp_filter_tool_remove_guide (filter_tool);
+        {
+          gimp_filter_tool_remove_split_labels (filter_tool);
+          gimp_filter_tool_remove_guide (filter_tool);
+        }
     }
   else if (! strcmp (pspec->name, "preview-split-alignment") ||
            ! strcmp (pspec->name, "preview-split-position"))
@@ -924,7 +936,14 @@ gimp_filter_tool_options_notify (GimpTool         *tool,
       gimp_filter_tool_update_filter (filter_tool);
 
       if (filter_options->preview_split)
-        gimp_filter_tool_move_guide (filter_tool);
+        {
+          gimp_filter_tool_move_guide (filter_tool);
+
+          /* if labels are still showing, redo them at the new position */
+          if (filter_tool->split_label_original ||
+              filter_tool->split_label_preview)
+            gimp_filter_tool_add_split_labels (filter_tool);
+        }
     }
   else if (! strcmp (pspec->name, "merge-filter") &&
            filter_tool->filter)
@@ -1780,6 +1799,9 @@ gimp_filter_tool_remove_guide (GimpFilterTool *filter_tool)
   GimpTool  *tool = GIMP_TOOL (filter_tool);
   GimpImage *image;
 
+  /* take down the labels too if they're still showing */
+  gimp_filter_tool_remove_split_labels (filter_tool);
+
   if (! filter_tool->preview_guide)
     return;
 
@@ -1836,6 +1858,157 @@ gimp_filter_tool_move_guide (GimpFilterTool *filter_tool)
       gimp_image_move_guide (gimp_item_get_image (item),
                              filter_tool->preview_guide, position, FALSE);
     }
+}
+
+/* kk so the split view guide shows which side is filtered vs original,
+ * but theres no visual hint telling the user which is which -- you just
+ * see a line. i added these three functions to throw up "Original" and
+ * "Preview" canvas text labels on each half when split view gets enabled,
+ * then pull them down after 3 seconds so they dont get in the way.
+ * positioning uses the same viewport + drawable intersection logic that
+ * the guide setup already does, and the labels get cleaned up if you
+ * disable split view or change orientation before the timer fires. */
+
+static void
+gimp_filter_tool_remove_split_labels (GimpFilterTool *filter_tool)
+{
+  GimpTool         *tool = GIMP_TOOL (filter_tool);
+  GimpDisplayShell *shell;
+
+  /* kill the timer if it's still ticking */
+  if (filter_tool->split_labels_timeout)
+    {
+      g_source_remove (filter_tool->split_labels_timeout);
+      filter_tool->split_labels_timeout = 0;
+    }
+
+  if (! tool->display)
+    return;
+
+  shell = gimp_display_get_shell (tool->display);
+
+  if (filter_tool->split_label_original)
+    {
+      gimp_display_shell_remove_item (shell, filter_tool->split_label_original);
+      g_clear_object (&filter_tool->split_label_original);
+    }
+
+  if (filter_tool->split_label_preview)
+    {
+      gimp_display_shell_remove_item (shell, filter_tool->split_label_preview);
+      g_clear_object (&filter_tool->split_label_preview);
+    }
+}
+
+static gboolean
+gimp_filter_tool_split_labels_timeout (gpointer data)
+{
+  GimpFilterTool *filter_tool = GIMP_FILTER_TOOL (data);
+
+  /* timer fired, take the labels down */
+  filter_tool->split_labels_timeout = 0;
+  gimp_filter_tool_remove_split_labels (filter_tool);
+
+  return G_SOURCE_REMOVE;
+}
+
+static void
+gimp_filter_tool_add_split_labels (GimpFilterTool *filter_tool)
+{
+  GimpTool          *tool    = GIMP_TOOL (filter_tool);
+  GimpFilterOptions *options = GIMP_FILTER_TOOL_GET_OPTIONS (filter_tool);
+  GimpDisplayShell  *shell   = gimp_display_get_shell (tool->display);
+  GimpItem          *item;
+  gint               x, y, width, height;
+  gint               split_pos;
+  gdouble            orig_x, orig_y, prev_x, prev_y;
+  gdouble            font_size = 18.0;
+
+  /* clear old labels first if they're still around */
+  gimp_filter_tool_remove_split_labels (filter_tool);
+
+  if (filter_tool->existing_filter)
+    item = GIMP_ITEM (gimp_drawable_filter_get_drawable (filter_tool->existing_filter));
+  else
+    item = GIMP_ITEM (tool->drawables->data);
+
+  /* grab the viewport so we know where to stick the labels */
+  gimp_display_shell_untransform_viewport (shell, TRUE,
+                                           &x, &y, &width, &height);
+
+  /* clamp to the drawable bounds, same way the guide setup does it */
+  if (! gimp_rectangle_intersect (gimp_item_get_offset_x (item),
+                                   gimp_item_get_offset_y (item),
+                                   gimp_item_get_width  (item),
+                                   gimp_item_get_height (item),
+                                   x, y, width, height,
+                                   &x, &y, &width, &height))
+    {
+      x      = gimp_item_get_offset_x (item);
+      y      = gimp_item_get_offset_y (item);
+      width  = gimp_item_get_width    (item);
+      height = gimp_item_get_height   (item);
+    }
+
+  split_pos = options->preview_split_position;
+
+  if (options->preview_split_alignment == GIMP_ALIGN_LEFT ||
+      options->preview_split_alignment == GIMP_ALIGN_RIGHT)
+    {
+      /* vertical split -- labels go left and right */
+      gint abs_split     = gimp_item_get_offset_x (item) + split_pos;
+      gint left_center   = (x + abs_split) / 2;
+      gint right_center  = (abs_split + x + width) / 2;
+      gint center_y      = y + height / 2;
+
+      if (options->preview_split_alignment == GIMP_ALIGN_LEFT)
+        {
+          /* left side = preview, right side = original */
+          prev_x = left_center;   prev_y = center_y;
+          orig_x = right_center;  orig_y = center_y;
+        }
+      else
+        {
+          /* right side = preview, left side = original */
+          orig_x = left_center;   orig_y = center_y;
+          prev_x = right_center;  prev_y = center_y;
+        }
+    }
+  else
+    {
+      /* horizontal split -- labels go top and bottom */
+      gint abs_split    = gimp_item_get_offset_y (item) + split_pos;
+      gint center_x     = x + width / 2;
+      gint top_center   = (y + abs_split) / 2;
+      gint bot_center   = (abs_split + y + height) / 2;
+
+      if (options->preview_split_alignment == GIMP_ALIGN_TOP)
+        {
+          /* top = preview, bottom = original */
+          prev_x = center_x;  prev_y = top_center;
+          orig_x = center_x;  orig_y = bot_center;
+        }
+      else
+        {
+          /* bottom = preview, top = original */
+          orig_x = center_x;  orig_y = top_center;
+          prev_x = center_x;  prev_y = bot_center;
+        }
+    }
+
+  filter_tool->split_label_original =
+    gimp_canvas_text_new (shell, orig_x, orig_y, font_size, _("Original"));
+  gimp_display_shell_add_item (shell, filter_tool->split_label_original);
+
+  filter_tool->split_label_preview =
+    gimp_canvas_text_new (shell, prev_x, prev_y, font_size, _("Preview"));
+  gimp_display_shell_add_item (shell, filter_tool->split_label_preview);
+
+  /* labels disappear after 3 seconds */
+  filter_tool->split_labels_timeout =
+    g_timeout_add (3000,
+                   gimp_filter_tool_split_labels_timeout,
+                   filter_tool);
 }
 
 static void

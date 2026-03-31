@@ -729,6 +729,12 @@ gimp_display_shell_guide_add_handler (GimpImage        *image,
                                 gimp_guide_get_position (guide),
                                 style);
 
+  /* regular guides respect the show_guides toggle, but split view
+   * guides do their own thing so we leave those alone */
+  if (style != GIMP_GUIDE_STYLE_SPLIT_VIEW)
+    gimp_canvas_item_set_visible (item,
+                                  gimp_display_shell_get_show_guides (shell));
+
   gimp_canvas_proxy_group_add_item (group, guide, item);
   g_object_unref (item);
 }
